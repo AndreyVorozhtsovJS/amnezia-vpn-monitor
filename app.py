@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -111,6 +112,11 @@ CACHE: dict[str, dict[str, Any]] = {}
 PREVIOUS_COUNTERS: dict[str, tuple[float, int, int]] = {}
 ALERT_TRACKER: dict[str, dict[str, Any]] = {}
 STEAL_WINDOW: dict[str, deque] = {}  # server -> deque[(ts, steal_pct)] for the steal alert
+# Mass outage = most servers unreachable in the same poll: almost always the
+# hoster's network or the monitor itself, not the servers. One alert instead of N.
+MASS_OUTAGE_SHARE = 0.75
+NETWORK_STATE: dict[str, Any] = {"count": 0, "alerted": False, "start": None, "last": None}
+NETWORK_EVENTS: deque = deque(maxlen=200)  # (start_ts, end_ts, servers_down) for the daily report
 SERVER_LOCKS: dict[str, asyncio.Lock] = {}
 SPEEDTEST_LOCKS: dict[str, asyncio.Lock] = {}
 RESTART_LOCKS: dict[str, asyncio.Lock] = {}
@@ -1288,6 +1294,7 @@ def help_texts() -> list[str]:
 
 АЛЕРТЫ (приходят сами)
 🔴 OFFLINE — нет связи {st.alert_after_failures} проверки подряд (~{offline_after // 60} мин)
+⚠️ Нет связи сразу с большинством серверов — одно сообщение вместо россыпи 🔴: это сбой сети хостера или самого мониторинга, а не серверов. Короткие сбои видны в утренней сводке (🌐)
 🟠 VPN container DOWN — контейнер не работает {st.alert_after_failures} проверки подряд
 🟡 CPU / RAM / диск выше порога {st.resource_alert_after} проверок подряд (~{res_after // 60} мин)
 🟡 steal — хостер в среднем забирает ≥{t.steal_pct:.0f}% CPU за {t.steal_minutes} мин (соседи по физическому серверу). Отбой — когда упадёт ниже {t.steal_pct / 2:.0f}%. Повторяется — пиши хостеру
@@ -1954,6 +1961,35 @@ async def process_alerts(context: ContextTypes.DEFAULT_TYPE, results: list[dict[
             log.exception("Failed to send Telegram alert")
             return False
 
+    now = time.time()
+    poll = SETTINGS.poll_interval_seconds
+    considered = [r for r in results if r["name"] not in MAINTENANCE]
+    down = [r["name"] for r in considered if not r.get("online")]
+    ns = NETWORK_STATE
+    mass = len(considered) >= 2 and len(down) >= max(2, math.ceil(len(considered) * MASS_OUTAGE_SHARE))
+    if mass:
+        ns["count"] += 1
+        ns["last"] = now
+        ns["start"] = ns["start"] or now
+        ns["down"] = max(ns.get("down", 0), len(down))
+        if ns["count"] >= SETTINGS.alert_after_failures and not ns["alerted"]:
+            ns["alerted"] = await send(
+                f"⚠️ Нет связи сразу с {len(down)} из {len(considered)} серверов: {', '.join(down)}\n"
+                "Одновременно серверы почти никогда не падают — скорее всего, сбой сети хостера "
+                "или самого сервера мониторинга.\n"
+                "Проверь канал хостера t.me/amneziahosting. Сообщу, когда связь вернётся."
+            )
+    elif ns["start"] is not None:
+        minutes = max(1, round((now - ns["start"]) / 60))
+        NETWORK_EVENTS.append((ns["start"], now, ns.get("down", 0)))
+        if ns["alerted"]:
+            still = f"\nВсё ещё недоступны: {', '.join(down)}" if down else ""
+            await send(f"🟢 Связь с серверами восстановлена (сбой ~{minutes} мин).{still}")
+        NETWORK_STATE.update(count=0, alerted=False, start=None, down=0)
+    # A server whose offline streak began during a mass outage is not alerted on
+    # its own until it stays down for a few more polls after the network is back.
+    grace_until = (ns["last"] or 0) + 5 * poll
+
     for result in results:
         name = result["name"]
         who = f" ({result.get('employee')})" if result.get("employee") else ""
@@ -1984,12 +2020,21 @@ async def process_alerts(context: ContextTypes.DEFAULT_TYPE, results: list[dict[
                 state["alerted"] = False
                 continue
             state["count"] += 1
+            if state["count"] == 1:
+                state["start"] = now
             needed = (
                 1 if kind == "steal"  # already averaged over steal_minutes
                 else SETTINGS.resource_alert_after
                 if kind in ("cpu", "mem", "disk")
                 else SETTINGS.alert_after_failures
             )
+            if (
+                kind == "offline"
+                and ns["last"] is not None
+                and state.get("start", now) <= ns["last"]
+                and now < grace_until
+            ):
+                continue  # part of a mass outage: covered by the single ⚠️ message
             if state["count"] >= needed and not state["alerted"]:
                 if kind == "offline":
                     text = f"🔴 {name}{who} is OFFLINE\nFailed checks: {state['count']}\n{description}"
@@ -2070,6 +2115,11 @@ async def build_report() -> str:
         if r.get("reboot_required"):
             lines.append("   ⚠️ reboot required (pending updates)")
     total = sum(s.get("samples", 0) for s in stats.values())
+    since = time.time() - 86400
+    events = [e for e in NETWORK_EVENTS if e[1] >= since]
+    if events:
+        total_min = sum(max(1, round((e[1] - e[0]) / 60)) for e in events)
+        lines += ["", f"🌐 Сбои связи со всеми серверами сразу: {len(events)} (всего ~{total_min} мин) — сеть хостера"]
     lines += ["", f"Monitor: {total} checks in 24h. No report tomorrow = check the monitor VPS."]
     return "\n".join(lines)
 

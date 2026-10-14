@@ -218,6 +218,10 @@ ssh root@MONITOR_IP 'install -m 644 /root/amnezia-vpn-monitor/app.py /opt/amnezi
 
 Optional `.env` settings: `HEALTHCHECK_URL` (external watchdog), `BACKUP_PASSPHRASE` (nightly encrypted backups — keep a copy in a password manager).
 
+## Mass outage detection
+
+If most servers (75%+) become unreachable in the same poll, it is almost always the hoster's network or the monitor itself rather than the servers. The bot then sends a single ⚠️ message instead of one 🔴 per server, and one 🟢 when connectivity returns. Servers whose outage started during the mass event are not alerted individually unless they stay down for 5 more polls after the network is back. Short events below the alert threshold are summarized in the daily report (🌐).
+
 ## Host steal alert
 
 Steal is CPU time the hypervisor gives to other tenants of the same physical host. The bot averages it over `thresholds.steal_minutes` (default 30) and sends 🟡 when the average reaches `thresholds.steal_pct` (default 20%); it clears only when the average drops below half of the threshold. Short spikes in the daily report do not trigger it. If it keeps firing, ask the hoster to move the VPS to another node.
