@@ -1244,7 +1244,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/traffic — трафик за месяц (/traffic vpn-01 — по дням и устройствам)\n"
         "/speed vpn-01 — скорость интернета VPS\n"
         "/rucheck vpn-01 — доступен ли сервер из России (блокировка РКН)\n"
-        "/paid — даты оплаты VPS (/paid all 2027-09-14 — всем сразу)\n"
+        "/paid — даты оплаты VPS (/paid all 2027-09-14 — всем сразу, /paid monitor 2027-03-10 — сервер мониторинга)\n"
         "/backup — бэкап конфигурации Amnezia сейчас\n"
         "/security — атаки, fail2ban, входы root\n"
         "/reboot vpn-01 — перезагрузить сервер\n"
@@ -1317,7 +1317,7 @@ def help_texts() -> list[str]:
 
 🚀 /speed {example} или кнопка «Speed» — замер интернет-канала самого VPS через Cloudflare (~30 с, ~70 МБ трафика). Показывает, не упёрся ли сервер в канал хостера.
 
-💳 /paid — до какого числа оплачен каждый VPS. После оплаты: /paid {example} 2026-11-15. За 5 дней и за 1 день до конца бот напомнит в утренней сводке.
+💳 /paid — до какого числа оплачен каждый VPS. После оплаты: /paid {example} 2026-11-15. Сервер мониторинга: /paid monitor 2027-03-10 (в «all» не входит). За 5 дней и за 1 день до конца бот напомнит в утренней сводке.
 
 💾 Бэкап — каждую ночь бот забирает конфигурацию Amnezia (ключи сервера и список клиентов) со всех серверов, шифрует паролем и хранит {st.backup_keep_days} дн. на сервере мониторинга. /backup — сделать сейчас. Восстановление — docs/RESTORE.md.
 
@@ -2120,6 +2120,9 @@ async def build_report() -> str:
     if events:
         total_min = sum(max(1, round((e[1] - e[0]) / 60)) for e in events)
         lines += ["", f"🌐 Сбои связи со всеми серверами сразу: {len(events)} (всего ~{total_min} мин) — сеть хостера"]
+    mon_pl = payment_line(MONITOR_PAY, await asyncio.to_thread(paid_until_for, MONITOR_PAY))
+    lines += ["", f"🖥 Сервер мониторинга: {mon_pl}" if mon_pl
+              else "🖥 Сервер мониторинга: дата оплаты не указана — /paid monitor 2027-03-10"]
     lines += ["", f"Monitor: {total} checks in 24h. No report tomorrow = check the monitor VPS."]
     return "\n".join(lines)
 
@@ -2267,6 +2270,16 @@ def backup_status_line(name: str) -> str | None:
 
 
 # ---------------------------------------------------------------- payments
+# The monitoring VPS itself is not polled, but its payment date is tracked like
+# a server's: /paid monitor 2027-03-10. Not included in "/paid all".
+MONITOR_PAY = Server(name="monitor", employee="сервер мониторинга", host="", port=22,
+                     user="", key_path="")
+
+
+def payment_targets() -> list[Server]:
+    return [*SERVERS, MONITOR_PAY]
+
+
 def paid_until_for(server: Server) -> dt.date | None:
     with _db_connect() as conn:
         row = conn.execute("SELECT paid_until FROM payments WHERE server = ?", (server.name,)).fetchone()
@@ -2307,7 +2320,7 @@ async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if name.lower() == "all":
                 updates += [(srv, day) for srv in SERVERS]
                 continue
-            srv = SERVER_MAP.get(name.lower())
+            srv = MONITOR_PAY if name.lower() == "monitor" else SERVER_MAP.get(name.lower())
             if not srv:
                 await update.effective_message.reply_text(f"Неизвестный сервер «{name}». Список: /servers")
                 return
@@ -2326,10 +2339,10 @@ async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     lines = ["💳 Оплата VPS", ""]
-    for srv in SERVERS:
+    for srv in payment_targets():
         paid = await asyncio.to_thread(paid_until_for, srv)
         lines.append(f"{srv.name}: {payment_line(srv, paid) or 'дата не указана'}")
-    lines += ["", "Указать: /paid vpn-01 2026-11-15 · всем сразу: /paid all 2026-11-15"]
+    lines += ["", "Указать: /paid vpn-01 2026-11-15 · всем VPN: /paid all 2026-11-15 · мониторинг: /paid monitor 2027-03-10"]
     await update.effective_message.reply_text("\n".join(lines))
 
 
@@ -2337,7 +2350,7 @@ async def payment_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not ALERT_CHAT_ID:
         return
     due = []
-    for srv in SERVERS:
+    for srv in payment_targets():
         paid = await asyncio.to_thread(paid_until_for, srv)
         if paid is not None and (paid - local_now().date()).days <= 5:
             due.append(f"{srv.name} ({srv.employee}): {payment_line(srv, paid)}")
